@@ -1,18 +1,13 @@
 # Changelog
 
-## [3.0.0] - 2026-11-30
+## [2.1.0] - 2026-11-30
 
-### Removed
-- **Breaking:** the v1.2 JSON/XML API and its models. Quickfile will decommission that API on 1 June 2027. Stay on 2.0.0 if you still need it.
-- **Breaking:** `QuickfileOptions.ApiKey`, `ApplicationId` and `Format`.
+Additions only; nothing is removed or changed for existing callers.
 
 ### Added
 - `RestSendSingleInvoiceAsync`, `RestBatchSendInvoicesAsync`, `RestChangeEstimateStatusAsync` and `RestConvertEstimateToInvoiceAsync`.
 - `CreditNote` and `CreditNotesApplied` on `InvoiceSingleModel`.
-- A test project under `tests/`.
-
-### Changed
-- **Breaking:** requests require `BearerToken` and throw `InvalidOperationException` without it.
+- A test project under `tests/`, run by the build.
 
 ## [2.0.0] - 2026-08-17
 

@@ -20,7 +20,7 @@ internal sealed class RecordingHandler(string response) : HttpMessageHandler
 
 public sealed class RestInvoiceTests
 {
-    private static (QuickfileClient Client, RecordingHandler Handler) Create(string response, string? token = "token-1")
+    private static (QuickfileClient Client, RecordingHandler Handler) Create(string response, string token = "token-1")
     {
         var handler = new RecordingHandler(response);
         var options = new QuickfileOptions { BearerToken = token, RestBaseUrl = "https://rest.test" };
@@ -98,17 +98,29 @@ public sealed class RestInvoiceTests
         Assert.Equal((901L, 20.25, "void"), (applied.Id!.Value, applied.Amount!.Value, applied.Type));
     }
 
-    [Theory]
-    [InlineData(null)]
-    [InlineData("  ")]
-    public async Task Without_a_bearer_token_nothing_is_sent(string? token)
+    [Fact]
+    public async Task Without_a_bearer_token_the_api_key_is_still_used_as_in_2_0()
     {
-        var (client, handler) = Create("{}", token);
+        var handler = new RecordingHandler("{}");
+        var client = new QuickfileClient(new HttpClient(handler), new QuickfileOptions { ApiKey = "api-key", RestBaseUrl = "https://rest.test" });
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => client.RestGetInvoiceAsync(900));
+        await client.RestGetInvoiceAsync(900);
 
-        Assert.Contains("BearerToken", error.Message);
-        Assert.Empty(handler.Calls);
+        Assert.Equal("Bearer api-key", Assert.Single(handler.Calls).Authorization);
+    }
+
+    [Fact]
+    public async Task The_legacy_api_is_still_available()
+    {
+        var handler = new RecordingHandler("{}");
+        var client = new QuickfileClient(new HttpClient(handler), new QuickfileOptions
+        {
+            AccountNumber = "123", ApiKey = "api-key", ApplicationId = "app"
+        });
+
+        await client.GetClientAsync(new Quickfile.Net.Models.ClientGetRequest());
+
+        Assert.Equal("https://api.quickfile.co.uk/1_2/Client_Get", Assert.Single(handler.Calls).Url);
     }
 
     [Fact]
