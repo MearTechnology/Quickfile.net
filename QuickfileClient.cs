@@ -1,20 +1,18 @@
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
-using System.Xml.Serialization;
-using Quickfile.Net.Models;
+using System.Text.Json;
+using Quickfile.Net.Models.Rest;
 
 namespace Quickfile.Net;
 
 /// <summary>
-/// A client for interacting with the Quickfile API (v1.2 SOAP/JSON and v2 REST).
-/// Supports JSON, XML, and REST endpoints.
+/// A client for the Quickfile REST API.
 /// </summary>
 public partial class QuickfileClient
 {
     private readonly HttpClient _httpClient;
     private readonly QuickfileOptions _options;
-    private const string JsonBaseUrl = "https://api.quickfile.co.uk/1_2/";
-    private const string XmlUrl = "https://api.quickfile.co.uk/xml";
 
     public QuickfileClient(HttpClient httpClient, QuickfileOptions options)
     {
@@ -22,454 +20,673 @@ public partial class QuickfileClient
         _options = options;
     }
 
-    private async Task<TResponse?> PostAsync<TRequest, TResponse>(string endpoint, TRequest body, Func<QuickfileResponseWrapper<TResponse>, QuickfileResponse<TResponse>?> selector) 
-        where TResponse : class
+    private static readonly JsonSerializerOptions RestJsonOptions = new()
     {
-        if (_options.Format == QuickfileFormat.Xml)
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
+
+    private HttpRequestMessage CreateRestRequest(HttpMethod method, string path, Dictionary<string, string?>? queryParams = null)
+    {
+        if (string.IsNullOrWhiteSpace(_options.BearerToken))
         {
-            return await PostXmlAsync<TRequest, TResponse>(endpoint, body);
+            throw new InvalidOperationException("QuickfileOptions.BearerToken is required for the REST API.");
         }
 
-        return await PostJsonAsync<TRequest, TResponse>(endpoint, body, selector);
-    }
+        var baseUrl = (_options.RestBaseUrl ?? "https://api-beta.quickfile.co.uk").TrimEnd('/');
+        var trimmedPath = path.TrimStart('/');
+        var url = $"{baseUrl}/{trimmedPath}";
 
-    private async Task<TResponse?> PostJsonAsync<TRequest, TResponse>(string endpoint, TRequest body, Func<QuickfileResponseWrapper<TResponse>, QuickfileResponse<TResponse>?> selector)
-        where TResponse : class
-    {
-        var payload = QuickfilePayload<TRequest>.Create(_options, body);
-        var response = await _httpClient.PostAsJsonAsync($"{JsonBaseUrl}{endpoint}", payload);
-        response.EnsureSuccessStatusCode();
-        
-        var wrapper = await response.Content.ReadFromJsonAsync<QuickfileResponseWrapper<TResponse>>();
-        return selector(wrapper!)?.Body;
-    }
-
-    private async Task<TResponse?> PostXmlAsync<TRequest, TResponse>(string endpoint, TRequest body)
-        where TResponse : class
-    {
-        var header = QuickfileHeader.Create(_options);
-        var payload = new QuickfileXmlPayload<TRequest> { Header = header, Body = body };
-
-        var ns = new XmlSerializerNamespaces();
-        string schemaNamespace = $"http://www.quickfile.co.uk/schemas/1_2/{endpoint}";
-        ns.Add("", schemaNamespace);
-
-        var root = new XmlRootAttribute(endpoint) { Namespace = schemaNamespace };
-        var serializer = new XmlSerializer(typeof(QuickfileXmlPayload<TRequest>), root);
-
-        string xml;
-        using (var sw = new Utf8StringWriter())
+        if (queryParams != null && queryParams.Count > 0)
         {
-            serializer.Serialize(sw, payload, ns);
-            xml = sw.ToString();
+            var nonNullParams = queryParams
+                .Where(kvp => !string.IsNullOrEmpty(kvp.Value))
+                .Select(kvp => $"{Uri.EscapeDataString(kvp.Key)}={Uri.EscapeDataString(kvp.Value!)}")
+                .ToList();
+
+            if (nonNullParams.Count > 0)
+            {
+                url += "?" + string.Join("&", nonNullParams);
+            }
         }
 
-        var content = new StringContent(xml, Encoding.UTF8, "text/xml");
-        var response = await _httpClient.PostAsync(XmlUrl, content);
-        response.EnsureSuccessStatusCode();
+        var request = new HttpRequestMessage(method, url);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.BearerToken);
 
-        string responseXml = await response.Content.ReadAsStringAsync();
-        var responseSerializer = new XmlSerializer(typeof(QuickfileXmlPayload<TResponse>), root);
-        using (var sr = new StringReader(responseXml))
+        return request;
+    }
+
+    private async Task<TResponse?> SendRestAsync<TResponse>(HttpMethod method, string path, object? body = null, Dictionary<string, string?>? queryParams = null, CancellationToken cancellationToken = default)
+        where TResponse : class
+    {
+        using var request = CreateRestRequest(method, path, queryParams);
+        if (body != null)
         {
-            var result = (QuickfileXmlPayload<TResponse>?)responseSerializer.Deserialize(sr);
-            return result?.Body;
+            var json = JsonSerializer.Serialize(body, body.GetType(), RestJsonOptions);
+            request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+        }
+
+        var response = await _httpClient.SendAsync(request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            var errContent = await response.Content.ReadAsStringAsync(cancellationToken);
+            throw new QuickfileRestException(response.StatusCode, $"Quickfile REST API error ({response.StatusCode}): {errContent}", errContent);
+        }
+
+        if (response.StatusCode == System.Net.HttpStatusCode.NoContent)
+        {
+            return null;
+        }
+
+        return await response.Content.ReadFromJsonAsync<TResponse>(RestJsonOptions, cancellationToken);
+    }
+
+    private async Task SendRestNoContentAsync(HttpMethod method, string path, object? body = null, Dictionary<string, string?>? queryParams = null, CancellationToken cancellationToken = default)
+    {
+        using var request = CreateRestRequest(method, path, queryParams);
+        if (body != null)
+        {
+            var json = JsonSerializer.Serialize(body, body.GetType(), RestJsonOptions);
+            request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+        }
+
+        var response = await _httpClient.SendAsync(request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            var errContent = await response.Content.ReadAsStringAsync(cancellationToken);
+            throw new QuickfileRestException(response.StatusCode, $"Quickfile REST API error ({response.StatusCode}): {errContent}", errContent);
         }
     }
 
-    /// <summary>
-    /// Searches for clients based on specific parameters such as company name or account reference.
-    /// </summary>
-    public Task<ClientSearchResponse?> SearchClientAsync(ClientSearchRequest request)
-        => PostAsync<ClientSearchRequest, ClientSearchResponse>("Client_Search", request, w => w.ClientSearch);
+    private async Task<TResponse?> SendRestMultipartAsync<TResponse>(string path, MultipartFormDataContent formContent, CancellationToken cancellationToken = default)
+        where TResponse : class
+    {
+        using var request = CreateRestRequest(HttpMethod.Post, path);
+        request.Content = formContent;
+
+        var response = await _httpClient.SendAsync(request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            var errContent = await response.Content.ReadAsStringAsync(cancellationToken);
+            throw new QuickfileRestException(response.StatusCode, $"Quickfile REST API error ({response.StatusCode}): {errContent}", errContent);
+        }
+
+        return await response.Content.ReadFromJsonAsync<TResponse>(RestJsonOptions, cancellationToken);
+    }
+
+    #region Account
 
     /// <summary>
-    /// Creates a new client record.
+    /// Get the business details for the connected user, e.g. business name, type, address, year end date, vat status and account size statistics.
     /// </summary>
-    public Task<ClientCreateResponse?> CreateClientAsync(ClientCreateRequest request)
-        => PostAsync<ClientCreateRequest, ClientCreateResponse>("Client_Create", request, w => w.ClientCreate);
+    public Task<AccountDto?> RestGetAccountMeAsync(CancellationToken cancellationToken = default)
+        => SendRestAsync<AccountDto>(HttpMethod.Get, "/account/me", cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Bank
 
     /// <summary>
-    /// Retrieves full details for a specific client and their contacts.
+    /// Query bank account transactions by date range, nominal code, reference or amount.
     /// </summary>
-    public Task<ClientGetResponse?> GetClientAsync(ClientGetRequest request)
-        => PostAsync<ClientGetRequest, ClientGetResponse>("Client_Get", request, w => w.ClientGet);
+    public Task<RestPagedResponse<BanksTransactionDetailedResponse>?> RestGetBankTransactionsAsync(long accountId, RestBankTransactionSearchParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestPagedResponse<BanksTransactionDetailedResponse>>(HttpMethod.Get, $"/bank_accounts/{accountId}/transactions", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Updates an existing client record.
+    /// Create untagged bank transactions.
     /// </summary>
-    public Task<ClientUpdateResponse?> UpdateClientAsync(ClientUpdateRequest request)
-        => PostAsync<ClientUpdateRequest, ClientUpdateResponse>("Client_Update", request, w => w.ClientUpdate);
+    public Task<BanksTransactionResponse?> RestCreateBankTransactionsAsync(long accountId, BanksCreateTransactionRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<BanksTransactionResponse>(HttpMethod.Post, $"/bank_accounts/{accountId}/transactions", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Deletes a client record.
+    /// Returns a list of bank accounts with optional nominal code and type filtering.
     /// </summary>
-    public Task<ClientDeleteResponse?> DeleteClientAsync(ClientDeleteRequest request)
-        => PostAsync<ClientDeleteRequest, ClientDeleteResponse>("Client_Delete", request, w => w.ClientDelete);
+    public Task<RestArrayResponse<BanksAccountsDetailResponse>?> RestGetBankAccountsAsync(RestBankAccountSearchParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestArrayResponse<BanksAccountsDetailResponse>>(HttpMethod.Get, "/bank_accounts", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Adds a new contact to an existing client.
+    /// Create a new bank account.
     /// </summary>
-    public Task<ClientInsertContactsResponse?> InsertClientContactsAsync(ClientInsertContactsRequest request)
-        => PostAsync<ClientInsertContactsRequest, ClientInsertContactsResponse>("Client_InsertContacts", request, w => w.ClientInsertContacts);
+    public Task<BanksAccountsResponse?> RestCreateBankAccountAsync(BanksAccountsCreateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<BanksAccountsResponse>(HttpMethod.Post, "/bank_accounts", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Creates a new sales invoice or estimate.
+    /// Returns a bank balance for a specific bank account.
     /// </summary>
-    public Task<InvoiceCreateResponse?> CreateInvoiceAsync(InvoiceCreateRequest request)
-        => PostAsync<InvoiceCreateRequest, InvoiceCreateResponse>("Invoice_Create", request, w => w.InvoiceCreate);
+    public Task<BanksAccountsBalancesResponse?> RestGetBankBalanceAsync(long accountId, CancellationToken cancellationToken = default)
+        => SendRestAsync<BanksAccountsBalancesResponse>(HttpMethod.Get, $"/bank_accounts/{accountId}/balance", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Retrieves full details for a single invoice or estimate.
+    /// Returns a list of supported banks.
     /// </summary>
-    public Task<InvoiceGetResponse?> GetInvoiceAsync(InvoiceGetRequest request)
-        => PostAsync<InvoiceGetRequest, InvoiceGetResponse>("Invoice_Get", request, w => w.InvoiceGet);
+    public Task<RestArrayResponse<BanksIdsResponse>?> RestGetSupportedBanksAsync(CancellationToken cancellationToken = default)
+        => SendRestAsync<RestArrayResponse<BanksIdsResponse>>(HttpMethod.Get, "/banks", cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Clients
 
     /// <summary>
-    /// Retrieves a temporary URL to download the PDF version of an invoice.
+    /// Retrieve client trading styles.
     /// </summary>
-    public Task<InvoiceGetPdfResponse?> GetInvoicePdfAsync(InvoiceGetRequest request)
-        => PostAsync<InvoiceGetRequest, InvoiceGetPdfResponse>("Invoice_GetPDF", request, w => w.InvoiceGetPdf);
+    public Task<RestArrayResponse<ClientTradingStylesResponse>?> RestGetClientTradingStylesAsync(CancellationToken cancellationToken = default)
+        => SendRestAsync<RestArrayResponse<ClientTradingStylesResponse>>(HttpMethod.Get, "/clients/styles", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Searches for invoices and estimates based on filters like date, status, or client.
+    /// Retrieve client records based on a set of search parameters.
     /// </summary>
-    public Task<InvoiceSearchResponse?> SearchInvoiceAsync(InvoiceSearchRequest request)
-        => PostAsync<InvoiceSearchRequest, InvoiceSearchResponse>("Invoice_Search", request, w => w.InvoiceSearch);
+    public Task<RestPagedResponse<ClientSearchModel>?> RestSearchClientsAsync(RestClientSearchParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestPagedResponse<ClientSearchModel>>(HttpMethod.Get, "/clients", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Deletes an invoice, estimate, or recurring profile.
+    /// Create a new client record.
     /// </summary>
-    public Task<InvoiceDeleteResponse?> DeleteInvoiceAsync(InvoiceDeleteRequest request)
-        => PostAsync<InvoiceDeleteRequest, InvoiceDeleteResponse>("Invoice_Delete", request, w => w.InvoiceDelete);
+    public Task<ClientBaseModel?> RestCreateClientAsync(ClientCreateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<ClientBaseModel>(HttpMethod.Post, "/clients", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Sends an invoice or estimate via email.
+    /// Retrieve client and contact data.
     /// </summary>
-    public Task<InvoiceSendResponse?> SendInvoiceAsync(InvoiceSendRequest request)
-        => PostAsync<InvoiceSendRequest, InvoiceSendResponse>("Invoice_Send", request, w => w.InvoiceSend);
+    public Task<ClientModel?> RestGetClientAsync(long id, RestClientGetParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<ClientModel>(HttpMethod.Get, $"/clients/{id}", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Generates a passwordless login URL for the client control panel.
+    /// Update an existing client record.
     /// </summary>
-    public Task<ClientLoginResponse?> ClientLoginAsync(ClientLoginRequest request)
-        => PostAsync<ClientLoginRequest, ClientLoginResponse>("Client_LogIn", request, w => w.ClientLogin);
+    public Task<ClientBaseModel?> RestUpdateClientAsync(long id, ClientUpdateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<ClientBaseModel>(HttpMethod.Put, $"/clients/{id}", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Initiates a new Direct Debit collection request for a client.
+    /// Delete a client record.
     /// </summary>
-    public Task<ClientNewDirectDebitCollectionResponse?> NewDirectDebitCollectionAsync(ClientNewDirectDebitCollectionRequest request)
-        => PostAsync<ClientNewDirectDebitCollectionRequest, ClientNewDirectDebitCollectionResponse>("Client_NewDirectDebitCollection", request, w => w.ClientNewDirectDebitCollection);
+    public Task RestDeleteClientAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestNoContentAsync(HttpMethod.Delete, $"/clients/{id}", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Queries bank Transactions by date range, nominal code, reference, or amount.
+    /// Retrieve client contact data.
     /// </summary>
-    public Task<BankSearchResponse?> SearchBankAsync(BankSearchRequest request)
-        => PostAsync<BankSearchRequest, BankSearchResponse>("Bank_Search", request, w => w.BankSearch);
+    public Task<List<ClientContactExModel>?> RestGetClientContactsAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<List<ClientContactExModel>>(HttpMethod.Get, $"/clients/{id}/contacts", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Retrieves detailed information for a specific bank account.
+    /// Create a new client contact record.
     /// </summary>
-    public Task<BankGetResponse?> GetBankAsync(BankGetRequest request)
-        => PostAsync<BankGetRequest, BankGetResponse>("Bank_Get", request, w => w.BankGet);
+    public Task<ClientContactExModel?> RestCreateClientContactAsync(long id, ClientContactCreateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<ClientContactExModel>(HttpMethod.Post, $"/clients/{id}/contacts", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Returns a list of all bank accounts grouped by type.
+    /// Update an existing client contact record.
     /// </summary>
-    public Task<BankGetAccountsResponse?> GetBankAccountsAsync(BankGetAccountsRequest request)
-        => PostAsync<BankGetAccountsRequest, BankGetAccountsResponse>("Bank_GetAccounts", request, w => w.BankGetAccounts);
+    public Task<ClientContactExModel?> RestUpdateClientContactAsync(long id, long contactId, ClientContactUpdateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<ClientContactExModel>(HttpMethod.Put, $"/clients/{id}/contacts/{contactId}", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Creates a new bank account in the system.
+    /// Delete a client contact record.
     /// </summary>
-    public Task<BankCreateAccountResponse?> CreateBankAccountAsync(BankCreateAccountRequest request)
-        => PostAsync<BankCreateAccountRequest, BankCreateAccountResponse>("Bank_CreateAccount", request, w => w.BankCreateAccount);
+    public Task RestDeleteClientContactAsync(long id, long contactId, CancellationToken cancellationToken = default)
+        => SendRestNoContentAsync(HttpMethod.Delete, $"/clients/{id}/contacts/{contactId}", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Creates untagged bank Transactions (statement lines).
+    /// Generate a secure tokenised login URL for a client.
     /// </summary>
-    public Task<BankCreateTransactionResponse?> CreateBankTransactionAsync(BankCreateTransactionRequest request)
-        => PostAsync<BankCreateTransactionRequest, BankCreateTransactionResponse>("Bank_CreateTransaction", request, w => w.BankCreateTransaction);
+    public Task<ClientLoginResponse?> RestCreateClientLoginUrlAsync(long id, ClientLoginRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<ClientLoginResponse>(HttpMethod.Post, $"/clients/{id}/login", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Returns current balances for a specific set of bank account IDs.
+    /// Initiate a new Direct Debit collection request.
     /// </summary>
-    public Task<BankGetAccountBalancesResponse?> GetBankBalancesAsync(BankGetAccountBalancesRequest request)
-        => PostAsync<BankGetAccountBalancesRequest, BankGetAccountBalancesResponse>("Bank_GetAccountBalances", request, w => w.BankGetAccountBalances);
+    public Task<ClientNewDDResponse?> RestCreateClientDirectDebitAsync(long id, ClientNewDDRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<ClientNewDDResponse>(HttpMethod.Post, $"/clients/{id}/new-direct-debit", body: request, cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Client Payments
 
     /// <summary>
-    /// Updates the status of an estimate (Accept or Decline).
+    /// Search for a client payment based on specific search parameters.
     /// </summary>
-    public Task<EstimateAcceptDeclineResponse?> AcceptDeclineEstimateAsync(EstimateAcceptDeclineRequest request)
-        => PostAsync<EstimateAcceptDeclineRequest, EstimateAcceptDeclineResponse>("Estimate_AcceptDecline", request, w => w.EstimateAcceptDecline);
+    public Task<RestPagedResponse<PaymentsClientSearchResponse>?> RestSearchClientPaymentsAsync(RestClientPaymentSearchParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestPagedResponse<PaymentsClientSearchResponse>>(HttpMethod.Get, "/client_payments", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Converts an existing estimate into a live sales invoice.
+    /// Create a new client payment record.
     /// </summary>
-    public Task<EstimateConvertToInvoiceResponse?> ConvertEstimateToInvoiceAsync(EstimateConvertToInvoiceRequest request)
-        => PostAsync<EstimateConvertToInvoiceRequest, EstimateConvertToInvoiceResponse>("Estimate_ConvertToInvoice", request, w => w.EstimateConvertToInvoice);
+    public Task<PaymentsClientPostResponse?> RestCreateClientPaymentAsync(PaymentsClientPostRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<PaymentsClientPostResponse>(HttpMethod.Post, "/client_payments", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Creates a new purchase invoice or receipt.
+    /// Retrieve a client payment record.
     /// </summary>
-    public Task<PurchaseCreateResponse?> CreatePurchaseAsync(PurchaseCreateRequest request)
-        => PostAsync<PurchaseCreateRequest, PurchaseCreateResponse>("Purchase_Create", request, w => w.PurchaseCreate);
+    public Task<PaymentsClientGetResponse?> RestGetClientPaymentAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<PaymentsClientGetResponse>(HttpMethod.Get, $"/client_payments/{id}", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Searches for purchase records based on specific parameters.
+    /// Delete a client payment record.
     /// </summary>
-    public Task<PurchaseSearchResponse?> SearchPurchaseAsync(PurchaseSearchRequest request)
-        => PostAsync<PurchaseSearchRequest, PurchaseSearchResponse>("Purchase_Search", request, w => w.PurchaseSearch);
+    public Task RestDeleteClientPaymentAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestNoContentAsync(HttpMethod.Delete, $"/client_payments/{id}", cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Documents
 
     /// <summary>
-    /// Retrieves full details for a specific purchase.
+    /// Upload a receipt to the Receipt Hub.
     /// </summary>
-    public Task<PurchaseGetResponse?> GetPurchaseAsync(PurchaseGetRequest request)
-        => PostAsync<PurchaseGetRequest, PurchaseGetResponse>("Purchase_Get", request, w => w.PurchaseGet);
+    public async Task<DocumentUploadResponse?> RestUploadReceiptAsync(Stream fileStream, string fileName, string captureDate, long? purchaseId = null, string? receiptName = null, CancellationToken cancellationToken = default)
+    {
+        using var form = new MultipartFormDataContent();
+        var fileContent = new StreamContent(fileStream);
+        form.Add(fileContent, "file", fileName);
+        form.Add(new StringContent(captureDate), "capture_date");
+
+        if (purchaseId.HasValue)
+        {
+            form.Add(new StringContent(purchaseId.Value.ToString()), "purchase_id");
+        }
+        if (!string.IsNullOrEmpty(receiptName))
+        {
+            form.Add(new StringContent(receiptName), "receipt_name");
+        }
+
+        return await SendRestMultipartAsync<DocumentUploadResponse>("/documents/receipt", form, cancellationToken);
+    }
 
     /// <summary>
-    /// Deletes a purchase record.
+    /// Upload a file attachment to a sales invoice.
     /// </summary>
-    public Task<PurchaseDeleteResponse?> DeletePurchaseAsync(PurchaseDeleteRequest request)
-        => PostAsync<PurchaseDeleteRequest, PurchaseDeleteResponse>("Purchase_Delete", request, w => w.PurchaseDelete);
+    public async Task<DocumentUploadResponse?> RestUploadSalesDocumentAsync(Stream fileStream, string fileName, long invoiceId, string? notes = null, CancellationToken cancellationToken = default)
+    {
+        using var form = new MultipartFormDataContent();
+        var fileContent = new StreamContent(fileStream);
+        form.Add(fileContent, "file", fileName);
+        form.Add(new StringContent(invoiceId.ToString()), "invoice_id");
+
+        if (!string.IsNullOrEmpty(notes))
+        {
+            form.Add(new StringContent(notes), "notes");
+        }
+
+        return await SendRestMultipartAsync<DocumentUploadResponse>("/documents/sales", form, cancellationToken);
+    }
 
     /// <summary>
-    /// Creates a new supplier record.
+    /// Upload a document to the Document Management area.
     /// </summary>
-    public Task<SupplierCreateResponse?> CreateSupplierAsync(SupplierCreateRequest request)
-        => PostAsync<SupplierCreateRequest, SupplierCreateResponse>("Supplier_Create", request, w => w.SupplierCreate);
+    public async Task<DocumentUploadResponse?> RestUploadGeneralDocumentAsync(Stream fileStream, string fileName, string? collectionName = null, CancellationToken cancellationToken = default)
+    {
+        using var form = new MultipartFormDataContent();
+        var fileContent = new StreamContent(fileStream);
+        form.Add(fileContent, "file", fileName);
+
+        if (!string.IsNullOrEmpty(collectionName))
+        {
+            form.Add(new StringContent(collectionName), "collection_name");
+        }
+
+        return await SendRestMultipartAsync<DocumentUploadResponse>("/documents/general", form, cancellationToken);
+    }
+
+    #endregion
+
+    #region Inventory
 
     /// <summary>
-    /// Searches for suppliers based on specific parameters.
+    /// Search for an inventory item.
     /// </summary>
-    public Task<SupplierSearchResponse?> SearchSupplierAsync(SupplierSearchRequest request)
-        => PostAsync<SupplierSearchRequest, SupplierSearchResponse>("Supplier_Search", request, w => w.SupplierSearch);
+    public Task<RestPagedResponse<InventoryItemModel>?> RestSearchInventoryAsync(RestInventorySearchParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestPagedResponse<InventoryItemModel>>(HttpMethod.Get, "/inventory", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Retrieves full details for a specific supplier.
+    /// Create a new inventory item.
     /// </summary>
-    public Task<SupplierGetResponse?> GetSupplierAsync(SupplierGetRequest request)
-        => PostAsync<SupplierGetRequest, SupplierGetResponse>("Supplier_Get", request, w => w.SupplierGet);
+    public Task<InventoryItemModel?> RestCreateInventoryItemAsync(InventoryCreateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<InventoryItemModel>(HttpMethod.Post, "/inventory", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Deletes a supplier record.
+    /// Get an inventory item by ID.
     /// </summary>
-    public Task<SupplierDeleteResponse?> DeleteSupplierAsync(SupplierDeleteRequest request)
-        => PostAsync<SupplierDeleteRequest, SupplierDeleteResponse>("Supplier_Delete", request, w => w.SupplierDelete);
+    public Task<InventoryItemModel?> RestGetInventoryItemAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<InventoryItemModel>(HttpMethod.Get, $"/inventory/{id}", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Creates a new inventory item or task.
+    /// Delete an existing inventory item.
     /// </summary>
-    public Task<ItemCreateResponse?> CreateItemAsync(ItemCreateRequest request)
-        => PostAsync<ItemCreateRequest, ItemCreateResponse>("Item_Create", request, w => w.ItemCreate);
+    public Task RestDeleteInventoryItemAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestNoContentAsync(HttpMethod.Delete, $"/inventory/{id}", cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Invoices
 
     /// <summary>
-    /// Deletes an inventory item or task.
+    /// Search for invoices and estimates using a specific set of search parameters.
     /// </summary>
-    public Task<ItemDeleteResponse?> DeleteItemAsync(ItemDeleteRequest request)
-        => PostAsync<ItemDeleteRequest, ItemDeleteResponse>("Item_Delete", request, w => w.ItemDelete);
+    public Task<RestPagedResponse<InvoiceModel>?> RestSearchInvoicesAsync(RestInvoiceSearchParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestPagedResponse<InvoiceModel>>(HttpMethod.Get, "/invoices", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Retrieves details for a specific inventory item or task.
+    /// Create a new invoice, estimate or recurring invoice template.
     /// </summary>
-    public Task<ItemGetResponse?> GetItemAsync(ItemGetRequest request)
-        => PostAsync<ItemGetRequest, ItemGetResponse>("Item_Get", request, w => w.ItemGet);
+    public Task<InvoiceSingleModel?> RestCreateInvoiceAsync(InvoicesCreateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<InvoiceSingleModel>(HttpMethod.Post, "/invoices", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Searches for inventory items or tasks based on search parameters.
+    /// Retrieve a single invoice, estimate or recurring invoice template.
     /// </summary>
-    public Task<ItemSearchResponse?> SearchItemAsync(ItemSearchRequest request)
-        => PostAsync<ItemSearchRequest, ItemSearchResponse>("Item_Search", request, w => w.ItemSearch);
+    public Task<InvoiceSingleModel?> RestGetInvoiceAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<InvoiceSingleModel>(HttpMethod.Get, $"/invoices/{id}", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Creates a new manual journal entry.
+    /// Update an existing invoice, estimate or recurring invoice template.
     /// </summary>
-    public Task<JournalCreateResponse?> CreateJournalAsync(JournalCreateRequest request)
-        => PostAsync<JournalCreateRequest, JournalCreateResponse>("Journal_Create", request, w => w.JournalCreate);
+    public Task<InvoiceSingleModel?> RestUpdateInvoiceAsync(long id, InvoicesUpdateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<InvoiceSingleModel>(HttpMethod.Put, $"/invoices/{id}", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Deletes an existing manual journal entry.
+    /// Delete an invoice, estimate or recurring invoice template.
     /// </summary>
-    public Task<JournalDeleteResponse?> DeleteJournalAsync(JournalDeleteRequest request)
-        => PostAsync<JournalDeleteRequest, JournalDeleteResponse>("Journal_Delete", request, w => w.JournalDelete);
+    public Task RestDeleteInvoiceAsync(long id, InvoiceDeleteRequest request, CancellationToken cancellationToken = default)
+        => SendRestNoContentAsync(HttpMethod.Delete, $"/invoices/{id}", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Retrieves full details for a specific journal entry.
+    /// Retrieve a URL for an invoice or estimate PDF document.
     /// </summary>
-    public Task<JournalGetResponse?> GetJournalAsync(JournalGetRequest request)
-        => PostAsync<JournalGetRequest, JournalGetResponse>("Journal_Get", request, w => w.JournalGet);
+    public Task<InvoiceGetPdfResponse?> RestGetInvoicePdfAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<InvoiceGetPdfResponse>(HttpMethod.Get, $"/invoices/{id}/get-pdf", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Searches for manual journals based on specific parameters.
+    /// Send an invoice, estimate or recurring invoice template.
     /// </summary>
-    public Task<JournalSearchResponse?> SearchJournalAsync(JournalSearchRequest request)
-        => PostAsync<JournalSearchRequest, JournalSearchResponse>("Journal_Search", request, w => w.JournalSearch);
+    public Task<InvoiceSendResponse?> RestSendInvoiceAsync(List<InvoiceSendRequest> request, CancellationToken cancellationToken = default)
+        => SendRestAsync<InvoiceSendResponse>(HttpMethod.Post, "/invoices/send", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Creates and attaches a project tag to a sales/purchase invoice, estimate, or purchase order.
+    /// Send a single invoice, estimate or recurring invoice template.
     /// </summary>
-    public Task<ProjectTagCreateResponse?> CreateProjectTagAsync(ProjectTagCreateRequest request)
-        => PostAsync<ProjectTagCreateRequest, ProjectTagCreateResponse>("Project_TagCreate", request, w => w.ProjectTagCreate);
+    public Task<InvoiceSendResponse?> RestSendSingleInvoiceAsync(long id, InvoiceSendSingleRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<InvoiceSendResponse>(HttpMethod.Post, $"/invoices/{id}/send", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Deletes a project tag from an associated record.
+    /// Send multiple invoices, estimates or recurring invoice templates.
     /// </summary>
-    public Task<ProjectTagDeleteResponse?> DeleteProjectTagAsync(ProjectTagDeleteRequest request)
-        => PostAsync<ProjectTagDeleteRequest, ProjectTagDeleteResponse>("Project_TagDelete", request, w => w.ProjectTagDelete);
+    public Task<InvoiceSendResponse?> RestBatchSendInvoicesAsync(List<InvoiceSendRequest> request, CancellationToken cancellationToken = default)
+        => SendRestAsync<InvoiceSendResponse>(HttpMethod.Post, "/invoices-batch-send", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Searches for project tags based on a search query.
+    /// Accept or decline an estimate, or return it to draft.
     /// </summary>
-    public Task<ProjectTagSearchResponse?> SearchProjectTagAsync(ProjectTagSearchRequest request)
-        => PostAsync<ProjectTagSearchRequest, ProjectTagSearchResponse>("Project_TagSearch", request, w => w.ProjectTagSearch);
+    public Task<EstimateChangeStatusResponse?> RestChangeEstimateStatusAsync(long id, EstimateChangeStatusRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<EstimateChangeStatusResponse>(HttpMethod.Post, $"/estimates/{id}/change-status", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Queries the nominal ledger based on date or amount range.
+    /// Convert an estimate into an invoice.
     /// </summary>
-    public Task<LedgerSearchResponse?> SearchLedgerAsync(LedgerSearchRequest request)
-        => PostAsync<LedgerSearchRequest, LedgerSearchResponse>("Ledger_Search", request, w => w.LedgerSearch);
+    public Task<EstimateConvertResponse?> RestConvertEstimateToInvoiceAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<EstimateConvertResponse>(HttpMethod.Post, $"/estimates/{id}/convert-to-invoice", cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Journals
 
     /// <summary>
-    /// Returns information on a specified range of nominal ledgers.
+    /// Search for a journal based on specific parameters.
     /// </summary>
-    public Task<LedgerGetNominalLedgersResponse?> GetNominalLedgersAsync(LedgerGetNominalLedgersRequest request)
-        => PostAsync<LedgerGetNominalLedgersRequest, LedgerGetNominalLedgersResponse>("Ledger_GetNominalLedgers", request, w => w.LedgerGetNominalLedgers);
+    public Task<RestPagedResponse<JournalSearchResponseItem>?> RestSearchJournalsAsync(RestJournalSearchParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestPagedResponse<JournalSearchResponseItem>>(HttpMethod.Get, "/journals", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Retrieves activity and Transactions for a specific nominal code.
+    /// Create a new journal entry.
     /// </summary>
-    public Task<LedgerGetResponse?> GetLedgerAsync(LedgerGetRequest request)
-        => PostAsync<LedgerGetRequest, LedgerGetResponse>("Ledger_Get", request, w => w.LedgerGet);
+    public Task<JournalCreateResponse?> RestCreateJournalAsync(JournalCreateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<JournalCreateResponse>(HttpMethod.Post, "/journals", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Creates a new payment record and allocates it to an invoice or purchase.
+    /// Retrieve an existing journal by ID.
     /// </summary>
-    public Task<PaymentCreateResponse?> CreatePaymentAsync(PaymentCreateRequest request)
-        => PostAsync<PaymentCreateRequest, PaymentCreateResponse>("Payment_Create", request, w => w.PaymentCreate);
+    public Task<JournalGetResponse?> RestGetJournalAsync(string id, CancellationToken cancellationToken = default)
+        => SendRestAsync<JournalGetResponse>(HttpMethod.Get, $"/journals/{id}", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Deletes a payment record.
+    /// Delete an existing journal entry.
     /// </summary>
-    public Task<PaymentDeleteResponse?> DeletePaymentAsync(PaymentDeleteRequest request)
-        => PostAsync<PaymentDeleteRequest, PaymentDeleteResponse>("Payment_Delete", request, w => w.PaymentDelete);
+    public Task RestDeleteJournalAsync(string id, CancellationToken cancellationToken = default)
+        => SendRestNoContentAsync(HttpMethod.Delete, $"/journals/{id}", cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Ledgers
 
     /// <summary>
-    /// Retrieves full details for a specific payment record.
+    /// Query a nominal ledger based on a specific date or amount range.
     /// </summary>
-    public Task<PaymentGetResponse?> GetPaymentAsync(PaymentGetRequest request)
-        => PostAsync<PaymentGetRequest, PaymentGetResponse>("Payment_Get", request, w => w.PaymentGet);
+    public Task<LedgersSearchResponse?> RestQueryLedgerAsync(RestLedgerSearchParameters parameters, CancellationToken cancellationToken = default)
+        => SendRestAsync<LedgersSearchResponse>(HttpMethod.Get, "/ledgers", queryParams: parameters.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Returns the collection of available payment method codes.
+    /// Returns information on a specified range of nominal ledgers from the chart of accounts.
     /// </summary>
-    public Task<PaymentGetPayMethodsResponse?> GetPaymentMethodsAsync(PaymentGetPayMethodsRequest request)
-        => PostAsync<PaymentGetPayMethodsRequest, PaymentGetPayMethodsResponse>("Payment_GetPayMethods", request, w => w.PaymentGetPayMethods);
+    public Task<List<LedgersNominalsResponse>?> RestGetNominalsAsync(RestLedgerNominalsParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<List<LedgersNominalsResponse>>(HttpMethod.Get, "/ledgers/nominals", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Projects
 
     /// <summary>
-    /// Searches for payments based on specific parameters.
+    /// Search for a project tag based on partial or complete string query.
     /// </summary>
-    public Task<PaymentSearchResponse?> SearchPaymentAsync(PaymentSearchRequest request)
-        => PostAsync<PaymentSearchRequest, PaymentSearchResponse>("Payment_Search", request, w => w.PaymentSearch);
+    public Task<List<string>?> RestSearchProjectsAsync(RestProjectSearchParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<List<string>>(HttpMethod.Get, "/projects", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Allocates an unassigned payment to a specific invoice or purchase.
+    /// Create and attach a project tag to a sales invoice, purchase invoice, estimate or purchase order.
     /// </summary>
-    public Task<PaymentAllocateResponse?> AllocatePaymentAsync(PaymentAllocateRequest request)
-        => PostAsync<PaymentAllocateRequest, PaymentAllocateResponse>("Payment_Allocate", request, w => w.PaymentAllocate);
+    public Task<List<string>?> RestAttachProjectTagsAsync(ProjectsCreateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<List<string>>(HttpMethod.Post, "/projects", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Creates a new purchase order.
+    /// Delete a project tag from a sales invoice, purchase invoice, estimate or purchase order.
     /// </summary>
-    public Task<PurchaseOrderCreateResponse?> CreatePurchaseOrderAsync(PurchaseOrderCreateRequest request)
-        => PostAsync<PurchaseOrderCreateRequest, PurchaseOrderCreateResponse>("PurchaseOrder_Create", request, w => w.PurchaseOrderCreate);
+    public Task<List<string>?> RestDeleteProjectTagsAsync(ProjectsDeleteRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<List<string>>(HttpMethod.Delete, "/projects", body: request, cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Purchases
 
     /// <summary>
-    /// Deletes an existing purchase order.
+    /// Search for purchases using a specific set of search parameters.
     /// </summary>
-    public Task<PurchaseOrderDeleteResponse?> DeletePurchaseOrderAsync(PurchaseOrderDeleteRequest request)
-        => PostAsync<PurchaseOrderDeleteRequest, PurchaseOrderDeleteResponse>("PurchaseOrder_Delete", request, w => w.PurchaseOrderDelete);
+    public Task<RestPagedResponse<PurchasesSearchResponse>?> RestSearchPurchasesAsync(RestPurchaseSearchParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestPagedResponse<PurchasesSearchResponse>>(HttpMethod.Get, "/purchases", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Retrieves full details for a specific purchase order.
+    /// Create a new purchase.
     /// </summary>
-    public Task<PurchaseOrderGetResponse?> GetPurchaseOrderAsync(PurchaseOrderGetRequest request)
-        => PostAsync<PurchaseOrderGetRequest, PurchaseOrderGetResponse>("PurchaseOrder_Get", request, w => w.PurchaseOrderGet);
+    public Task<PurchasesGetResponse?> RestCreatePurchaseAsync(PurchasesPostRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<PurchasesGetResponse>(HttpMethod.Post, "/purchases", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Searches for purchase orders based on specific parameters.
+    /// Retrieve a single purchase.
     /// </summary>
-    public Task<PurchaseOrderSearchResponse?> SearchPurchaseOrderAsync(PurchaseOrderSearchRequest request)
-        => PostAsync<PurchaseOrderSearchRequest, PurchaseOrderSearchResponse>("PurchaseOrder_Search", request, w => w.PurchaseOrderSearch);
+    public Task<PurchasesGetResponse?> RestGetPurchaseAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<PurchasesGetResponse>(HttpMethod.Get, $"/purchases/{id}", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Updates an existing purchase invoice or receipt.
+    /// Update a purchase.
     /// </summary>
-    public Task<PurchaseUpdateResponse?> UpdatePurchaseAsync(PurchaseUpdateRequest request)
-        => PostAsync<PurchaseUpdateRequest, PurchaseUpdateResponse>("Purchase_Update", request, w => w.PurchaseUpdate);
+    public Task<PurchasesGetResponse?> RestUpdatePurchaseAsync(long id, PurchasesPutRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<PurchasesGetResponse>(HttpMethod.Put, $"/purchases/{id}", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Updates an existing supplier record.
+    /// Delete a purchase.
     /// </summary>
-    public Task<SupplierUpdateResponse?> UpdateSupplierAsync(SupplierUpdateRequest request)
-        => PostAsync<SupplierUpdateRequest, SupplierUpdateResponse>("Supplier_Update", request, w => w.SupplierUpdate);
+    public Task RestDeletePurchaseAsync(long id, InvoiceDeleteRequest request, CancellationToken cancellationToken = default)
+        => SendRestNoContentAsync(HttpMethod.Delete, $"/purchases/{id}", body: request, cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Purchase Orders
 
     /// <summary>
-    /// Uploads a document to the Document Management area or Receipt Hub.
+    /// Retrieve a single purchase order.
     /// </summary>
-    public Task<DocumentUploadResponse?> UploadDocumentAsync(DocumentUploadRequest request)
-        => PostAsync<DocumentUploadRequest, DocumentUploadResponse>("Document_Upload", request, w => w.DocumentUpload);
+    public Task<PurchaseOrdersGetResponse?> RestGetPurchaseOrderAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<PurchaseOrdersGetResponse>(HttpMethod.Get, $"/purchase-orders/{id}", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Retrieves a creditor or debtor ageing report.
+    /// Update a purchase order.
     /// </summary>
-    public Task<ReportAgeingResponse?> GetAgeingReportAsync(ReportAgeingRequest request)
-        => PostAsync<ReportAgeingRequest, ReportAgeingResponse>("Report_Ageing", request, w => w.ReportAgeing);
+    public Task<PurchasesGetResponse?> RestUpdatePurchaseOrderAsync(long id, PurchaseOrderPutRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<PurchasesGetResponse>(HttpMethod.Put, $"/purchase-orders/{id}", body: request, cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Retrieves a balance sheet report for a specific date.
+    /// Delete a purchase order.
     /// </summary>
-    public Task<ReportBalanceSheetResponse?> GetBalanceSheetAsync(ReportBalanceSheetRequest request)
-        => PostAsync<ReportBalanceSheetRequest, ReportBalanceSheetResponse>("Report_BalanceSheet", request, w => w.ReportBalanceSheet);
+    public Task RestDeletePurchaseOrderAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestNoContentAsync(HttpMethod.Delete, $"/purchase-orders/{id}", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Retrieves the full Chart of Accounts for the account.
+    /// Create a new purchase order.
     /// </summary>
-    public Task<ReportChartOfAccountsResponse?> GetChartOfAccountsAsync(ReportChartOfAccountsRequest request)
-        => PostAsync<ReportChartOfAccountsRequest, ReportChartOfAccountsResponse>("Report_ChartOfAccounts", request, w => w.ReportChartOfAccounts);
+    public Task<PurchaseOrdersGetResponse?> RestCreatePurchaseOrderAsync(PurchaseOrderPostRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<PurchaseOrdersGetResponse>(HttpMethod.Post, "/purchase-orders", body: request, cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Reports
 
     /// <summary>
-    /// Retrieves a Profit and Loss report for a specified date range.
+    /// Retrieves a chart of nominal accounts report.
     /// </summary>
-    public Task<ReportProfitAndLossResponse?> GetProfitAndLossAsync(ReportProfitAndLossRequest request)
-        => PostAsync<ReportProfitAndLossRequest, ReportProfitAndLossResponse>("Report_ProfitAndLoss", request, w => w.ReportProfitAndLoss);
+    public Task<RestArrayResponse<ChartOfAccountsResponse>?> RestGetChartOfAccountsReportAsync(RestChartOfAccountsParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestArrayResponse<ChartOfAccountsResponse>>(HttpMethod.Get, "/reports/chart-of-accounts", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Retrieves a balance sheet report.
+    /// </summary>
+    public Task<BalanceSheetResponse?> RestGetBalanceSheetReportAsync(string? dateTo = null, CancellationToken cancellationToken = default)
+    {
+        var query = !string.IsNullOrEmpty(dateTo) ? new Dictionary<string, string?> { ["date_to"] = dateTo } : null;
+        return SendRestAsync<BalanceSheetResponse>(HttpMethod.Get, "/reports/balance-sheet", queryParams: query, cancellationToken: cancellationToken);
+    }
+
+    /// <summary>
+    /// Retrieves a report of aged debtor or creditor invoices.
+    /// </summary>
+    public Task<RestPagedResponse<AgeingResponse>?> RestGetAgeingReportAsync(RestAgeingParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestPagedResponse<AgeingResponse>>(HttpMethod.Get, "/reports/ageing", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Retrieves a profit and loss report.
+    /// </summary>
+    public Task<ProfitAndLossResponse?> RestGetProfitAndLossReportAsync(RestProfitAndLossParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<ProfitAndLossResponse>(HttpMethod.Get, "/reports/profit-and-loss", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
     /// Retrieves a list of filed and open VAT returns.
     /// </summary>
-    public Task<ReportVatObligationsResponse?> GetVatObligationsAsync(ReportVatObligationsRequest request)
-        => PostAsync<ReportVatObligationsRequest, ReportVatObligationsResponse>("Report_VatObligations", request, w => w.ReportVatObligations);
+    public Task<RestArrayResponse<VatObligationsResponse>?> RestGetVatObligationsReportAsync(RestVatObligationsParameters parameters, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestArrayResponse<VatObligationsResponse>>(HttpMethod.Get, "/reports/vat-obligations", queryParams: parameters.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Retrieves a list of active subscriptions for the account.
+    /// Retrieves a list of subscriptions.
     /// </summary>
-    public Task<ReportSubscriptionsResponse?> GetSubscriptionsAsync(ReportSubscriptionsRequest request)
-        => PostAsync<ReportSubscriptionsRequest, ReportSubscriptionsResponse>("Report_Subscriptions", request, w => w.ReportSubscriptions);
+    public Task<RestArrayResponse<SubscriptionsResponse>?> RestGetSubscriptionsReportAsync(CancellationToken cancellationToken = default)
+        => SendRestAsync<RestArrayResponse<SubscriptionsResponse>>(HttpMethod.Get, "/reports/subscriptions", cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Creates a note for an invoice, purchase, client, or supplier.
+    /// Query the system event log.
     /// </summary>
-    public Task<SystemCreateNoteResponse?> CreateSystemNoteAsync(SystemCreateNoteRequest request)
-        => PostAsync<SystemCreateNoteRequest, SystemCreateNoteResponse>("System_CreateNote", request, w => w.SystemCreateNote);
+    public Task<EventLogResponse?> RestGetEventLogReportAsync(RestEventLogParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<EventLogResponse>(HttpMethod.Get, "/reports/eventlog", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Suppliers
 
     /// <summary>
-    /// Queries the system event log.
+    /// Retrieve supplier records based on a set of search parameters.
     /// </summary>
-    public Task<SystemSearchEventsResponse?> SearchSystemEventsAsync(SystemSearchEventsRequest request)
-        => PostAsync<SystemSearchEventsRequest, SystemSearchEventsResponse>("System_SearchEvents", request, w => w.SystemSearchEvents);
+    public Task<RestPagedResponse<SupplierSearchModel>?> RestSearchSuppliersAsync(RestSupplierSearchParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestPagedResponse<SupplierSearchModel>>(HttpMethod.Get, "/suppliers", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
 
     /// <summary>
-    /// Returns meta-details for the authorized account (e.g., account type, currency).
+    /// Create a new supplier record.
     /// </summary>
-    public Task<SystemGetAccountDetailsResponse?> GetAccountDetailsAsync(SystemGetAccountDetailsRequest request)
-        => PostAsync<SystemGetAccountDetailsRequest, SystemGetAccountDetailsResponse>("System_GetAccountDetails", request, w => w.SystemGetAccountDetails);
+    public Task<SupplierBaseModel?> RestCreateSupplierAsync(SupplierCreateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<SupplierBaseModel>(HttpMethod.Post, "/suppliers", body: request, cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Retrieve supplier and contact data.
+    /// </summary>
+    public Task<SupplierBaseModel?> RestGetSupplierAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<SupplierBaseModel>(HttpMethod.Get, $"/suppliers/{id}", cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Update a supplier record.
+    /// </summary>
+    public Task<SupplierBaseModel?> RestUpdateSupplierAsync(long id, SupplierUpdateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<SupplierBaseModel>(HttpMethod.Put, $"/suppliers/{id}", body: request, cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Delete a supplier record.
+    /// </summary>
+    public Task RestDeleteSupplierAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestNoContentAsync(HttpMethod.Delete, $"/suppliers/{id}", cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Retrieve supplier contact data.
+    /// </summary>
+    public Task<List<SupplierContactModel>?> RestGetSupplierContactsAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<List<SupplierContactModel>>(HttpMethod.Get, $"/suppliers/{id}/contacts", cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Create a new supplier contact record.
+    /// </summary>
+    public Task<SupplierContactModel?> RestCreateSupplierContactAsync(long id, SupplierContactCreateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<SupplierContactModel>(HttpMethod.Post, $"/suppliers/{id}/contacts", body: request, cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Update an existing supplier contact record.
+    /// </summary>
+    public Task<SupplierContactModel?> RestUpdateSupplierContactAsync(long id, long contactId, SupplierContactUpdateRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<SupplierContactModel>(HttpMethod.Put, $"/suppliers/{id}/contacts/{contactId}", body: request, cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Delete a supplier contact record.
+    /// </summary>
+    public Task RestDeleteSupplierContactAsync(long id, long contactId, CancellationToken cancellationToken = default)
+        => SendRestNoContentAsync(HttpMethod.Delete, $"/suppliers/{id}/contacts/{contactId}", cancellationToken: cancellationToken);
+
+    #endregion
+
+    #region Supplier Payments
+
+    /// <summary>
+    /// Search for a supplier payment based on specific search parameters.
+    /// </summary>
+    public Task<RestPagedResponse<PaymentsSupplierSearchResponse>?> RestSearchSupplierPaymentsAsync(RestSupplierPaymentSearchParameters? parameters = null, CancellationToken cancellationToken = default)
+        => SendRestAsync<RestPagedResponse<PaymentsSupplierSearchResponse>>(HttpMethod.Get, "/supplier_payments", queryParams: parameters?.ToDictionary(), cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Create a new supplier payment record.
+    /// </summary>
+    public Task<PaymentsSupplierPostResponse?> RestCreateSupplierPaymentAsync(PaymentsSupplierPostRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<PaymentsSupplierPostResponse>(HttpMethod.Post, "/supplier_payments", body: request, cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Retrieve a supplier payment record.
+    /// </summary>
+    public Task<PaymentsSupplierGetResponse?> RestGetSupplierPaymentAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<PaymentsSupplierGetResponse>(HttpMethod.Get, $"/supplier_payments/{id}", cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Delete a supplier payment record.
+    /// </summary>
+    public Task RestDeleteSupplierPaymentAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestNoContentAsync(HttpMethod.Delete, $"/supplier_payments/{id}", cancellationToken: cancellationToken);
+
+    #endregion
 }

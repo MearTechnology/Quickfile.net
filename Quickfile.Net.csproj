@@ -4,17 +4,22 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>2.0.0</Version>
+    <Version>3.0.0</Version>
     <Title>Quickfile.Net</Title>
     <Authors>Mear Technology</Authors>
-    <Description>A comprehensive .NET 10 wrapper for the Quickfile API (v1.2 JSON/XML and v2 REST APIs) across all endpoints.</Description>
+    <Description>A .NET 10 client for the Quickfile REST API, with webhook signature checking.</Description>
     <RepositoryUrl>https://github.com/meartechnology/Quickfile.Net</RepositoryUrl>
     <PackageProjectUrl>https://www.meartechnology.co.uk</PackageProjectUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <PackageTags>Quickfile;Accounting;API;JSON;XML;REST;.NET10</PackageTags>
+    <PackageTags>Quickfile;Accounting;API;REST;.NET10</PackageTags>
     <PackageId>Quickfile.Net</PackageId>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="tests/**" />
+    <None Remove="tests/**" />
+  </ItemGroup>
 
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="\" />
