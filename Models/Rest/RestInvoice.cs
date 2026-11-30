@@ -162,6 +162,12 @@ public class InvoiceSingleLine
 
 public class InvoiceSingleModel
 {
+    [JsonPropertyName("credit_note")]
+    public InvoiceCreditNoteLink? CreditNote { get; set; }
+
+    [JsonPropertyName("credit_notes_applied")]
+    public List<InvoiceAppliedCreditNote>? CreditNotesApplied { get; set; }
+
     [JsonPropertyName("id")]
     public long? Id { get; set; }
 
@@ -531,4 +537,74 @@ public class RecurringProfileModel
     [JsonPropertyName("dd_delay")]
     public int? DdDelay { get; set; }
 
+}
+
+public class InvoiceCreditNoteLink
+{
+    [JsonPropertyName("type")]
+    public string? Type { get; set; }
+
+    [JsonPropertyName("invoice_id")]
+    public long? InvoiceId { get; set; }
+}
+
+public class InvoiceAppliedCreditNote
+{
+    [JsonPropertyName("id")]
+    public long? Id { get; set; }
+
+    [JsonPropertyName("amount")]
+    public double? Amount { get; set; }
+
+    [JsonPropertyName("type")]
+    public string? Type { get; set; }
+}
+
+public class InvoiceSendSingleRequest
+{
+    [JsonPropertyName("by_email")]
+    public bool? ByEmail { get; set; }
+
+    [JsonPropertyName("by_snail_mail")]
+    public bool? BySnailMail { get; set; }
+
+    [JsonPropertyName("client_contact_id")]
+    public long? ClientContactId { get; set; }
+}
+
+public class EstimateChangeStatusRequest
+{
+    /// <summary>accept, decline or draft.</summary>
+    [JsonPropertyName("action")]
+    public required string Action { get; set; }
+
+    [JsonPropertyName("purchase_order_ref")]
+    public string? PurchaseOrderRef { get; set; }
+
+    [JsonPropertyName("comments")]
+    public string? Comments { get; set; }
+
+    [JsonPropertyName("notify_client")]
+    public bool? NotifyClient { get; set; }
+}
+
+public class EstimateChangeStatusResponse
+{
+    [JsonPropertyName("id")]
+    public long? Id { get; set; }
+
+    [JsonPropertyName("status")]
+    public string? Status { get; set; }
+}
+
+public class EstimateConvertResponse
+{
+    [JsonPropertyName("invoice_id")]
+    public long? InvoiceId { get; set; }
+
+    [JsonPropertyName("invoice_number")]
+    public string? InvoiceNumber { get; set; }
+
+    [JsonPropertyName("invoice_total")]
+    public double? InvoiceTotal { get; set; }
 }

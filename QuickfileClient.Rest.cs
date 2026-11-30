@@ -388,6 +388,30 @@ public partial class QuickfileClient
     public Task<InvoiceSendResponse?> RestSendInvoiceAsync(List<InvoiceSendRequest> request, CancellationToken cancellationToken = default)
         => SendRestAsync<InvoiceSendResponse>(HttpMethod.Post, "/invoices/send", body: request, cancellationToken: cancellationToken);
 
+    /// <summary>
+    /// Send a single invoice, estimate or recurring invoice template.
+    /// </summary>
+    public Task<InvoiceSendResponse?> RestSendSingleInvoiceAsync(long id, InvoiceSendSingleRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<InvoiceSendResponse>(HttpMethod.Post, $"/invoices/{id}/send", body: request, cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Send multiple invoices, estimates or recurring invoice templates.
+    /// </summary>
+    public Task<InvoiceSendResponse?> RestBatchSendInvoicesAsync(List<InvoiceSendRequest> request, CancellationToken cancellationToken = default)
+        => SendRestAsync<InvoiceSendResponse>(HttpMethod.Post, "/invoices-batch-send", body: request, cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Accept or decline an estimate, or return it to draft.
+    /// </summary>
+    public Task<EstimateChangeStatusResponse?> RestChangeEstimateStatusAsync(long id, EstimateChangeStatusRequest request, CancellationToken cancellationToken = default)
+        => SendRestAsync<EstimateChangeStatusResponse>(HttpMethod.Post, $"/estimates/{id}/change-status", body: request, cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Convert an estimate into an invoice.
+    /// </summary>
+    public Task<EstimateConvertResponse?> RestConvertEstimateToInvoiceAsync(long id, CancellationToken cancellationToken = default)
+        => SendRestAsync<EstimateConvertResponse>(HttpMethod.Post, $"/estimates/{id}/convert-to-invoice", cancellationToken: cancellationToken);
+
     #endregion
 
     #region Journals

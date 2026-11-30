@@ -95,6 +95,10 @@ The unified `QuickfileClient` exposes all v2 REST endpoints (prefixed with `Rest
 - `RestDeleteInvoiceAsync(id, request)`: Delete invoice/estimate.
 - `RestGetInvoicePdfAsync(id)`: Get PDF document URL for invoice.
 - `RestSendInvoiceAsync(request)`: Send invoice/estimate via email.
+- `RestSendSingleInvoiceAsync(id, request)`: Send one invoice, estimate or recurring template.
+- `RestBatchSendInvoicesAsync(request)`: Send several documents.
+- `RestChangeEstimateStatusAsync(id, request)`: Accept, decline or return an estimate to draft.
+- `RestConvertEstimateToInvoiceAsync(id)`: Convert an estimate into an invoice.
 
 ### Journals & Ledgers
 - `RestSearchJournalsAsync(parameters)`: Search manual journals.
